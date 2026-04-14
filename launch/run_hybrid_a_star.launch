@@ -14,15 +14,15 @@
     <node pkg="map_server" type="map_server" name="map_server" args="$(find hybrid_a_star)/maps/map.yaml"/>
 
     <node pkg="hybrid_a_star" type="run_hybrid_astar" name="run_hybrid_astar" output="screen">
-        <param name="planner/steering_angle" value="15.0"/>
-        <param name="planner/steering_angle_discrete_num" value="1"/>
-        <param name="planner/wheel_base" value="2.0"/>
-        <param name="planner/segment_length" value="1.6"/>
-        <param name="planner/segment_length_discrete_num" value="8"/>
-        <param name="planner/steering_penalty" value="1.5"/>
-        <param name="planner/reversing_penalty" value="3.0"/>
-        <param name="planner/steering_change_penalty" value="2.0"/>
-        <param name="planner/shot_distance" value="5.0"/>
+        <param name="planner/steering_angle" value="45.0"/>  <!-- 最大前轮转角 -->
+        <param name="planner/steering_angle_discrete_num" value="5"/>  <!-- 转角离散化数量 -->
+        <param name="planner/wheel_base" value="1.0"/>  <!-- 前后轴距 -->
+        <param name="planner/segment_length" value="0.4"/>  <!-- 每一步扩展的弧长，建议约等于车长的 1/3 -->
+        <param name="planner/segment_length_discrete_num" value="10"/>  <!-- 每段分成几步做碰撞检测 -->
+        <param name="planner/steering_penalty" value="5.0"/>  <!-- 转弯的代价惩罚 -->
+        <param name="planner/reversing_penalty" value="3.0"/>  <!-- 倒车的代价惩罚 -->
+        <param name="planner/steering_change_penalty" value="5.0"/>  <!-- 转向变化的代价惩罚 -->
+        <param name="planner/shot_distance" value="5.0"/>  <!-- 距终点多近时尝试 RS 曲线直接连接 -->
     </node>
 
 </launch>

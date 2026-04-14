@@ -30,8 +30,39 @@
 #include "hybrid_a_star/timer.h"
 #include "hybrid_a_star/trajectory_optimizer.h"
 
+#include <queue>
+#include <limits>
+
 #include <iostream>
 
+// 关键参数说明：
+//
+// segment_length_ （节点步长）
+//   每次扩展一个邻居节点时车辆走过的总弧长，即搜索图的"边长"。
+//   同时作为状态栅格分辨率使用——两者必须保持一致，否则直行步长小于格子尺寸时，
+//   直行节点会落在当前格子内被去重剪枝，而转弯节点因方向偏移更容易落入相邻格子，
+//   导致搜索器系统性地偏好转弯路径，产生蜿蜒轨迹。
+//
+// segment_length_discrete_num_ （碰撞检测细分数）
+//   将一段 segment_length_ 切成多少小步做碰撞检测。值越大检测越细致，
+//   但计算量也越大。建议保证 move_step_size_ ≤ 地图分辨率，避免漏检。
+//
+// move_step_size_ （碰撞检测步长）
+//   move_step_size_ = segment_length_ / segment_length_discrete_num_
+//   仅用于 GetNeighborNodes 中逐步调用 DynamicModel + CheckCollision，
+//   以及 GetPath 返回的路径中间点间距。
+//
+// steering_angle_ （最大前轮转角，度）
+//   车辆前轮的最大物理转角，决定最小转弯半径：r = wheel_base / tan(steering_angle)。
+//
+// steering_discrete_num_ （转角离散档位数）
+//   将 [0, steering_angle] 均匀划分为多少档，实际可用转角为
+//   i × (steering_angle / steering_discrete_num_)，i ∈ [-N, +N]，共 2N+1 个方向。
+//   值越大路径越平滑，但分支因子和计算量也成倍增加。
+//
+// wheel_base_ （轴距）
+//   前后轴之间的距离，用于运动学模型（自行车模型）计算航向变化率：
+//   dθ/ds = tan(phi) / wheel_base_
 HybridAStar::HybridAStar(double steering_angle, int steering_angle_discrete_num, double segment_length,
                          int segment_length_discrete_num, double wheel_base, double steering_penalty,
                          double reversing_penalty, double steering_change_penalty, double shot_distance,
@@ -65,7 +96,7 @@ HybridAStar::~HybridAStar() {
 
 void HybridAStar::Init(double x_lower, double x_upper, double y_lower, double y_upper,
                        double state_grid_resolution, double map_grid_resolution) {
-    SetVehicleShape(4.7, 2.0, 1.3);
+    SetVehicleShape(1.7, 0.8, 0.5);
 
     map_x_lower_ = x_lower;
     map_x_upper_ = x_upper;
@@ -86,6 +117,13 @@ void HybridAStar::Init(double x_lower, double x_upper, double y_lower, double y_
     }
 
     map_data_ = new uint8_t[MAP_GRID_SIZE_X_ * MAP_GRID_SIZE_Y_];
+
+    if (heuristic_map_) {
+        delete[] heuristic_map_;
+        heuristic_map_ = nullptr;
+    }
+
+    heuristic_map_ = new double[MAP_GRID_SIZE_X_ * MAP_GRID_SIZE_Y_];
 
     if (state_node_map_) {
         for (int i = 0; i < STATE_GRID_SIZE_X_; ++i) {
@@ -126,14 +164,26 @@ void HybridAStar::Init(double x_lower, double x_upper, double y_lower, double y_
     }
 }
 
+// Bresenham 直线扫描：检查从栅格点 (x0,y0) 到 (x1,y1) 的连线上是否存在障碍物或越界。
+// 返回 true 表示连线无碰撞，false 表示碰撞或越界。
+//
+// Bresenham 算法用纯整数运算逐格遍历直线，避免浮点三角函数，效率高。
+// 核心思路：沿主轴（x 或 y 中跨度更大的方向）每步走 1 格，
+// 用累积误差 error 决定副轴何时步进 1 格，从而近似直线轨迹。
+//
+// steep 处理：若 |dy| > |dx|，则交换 x/y 使主轴始终为 x，
+// 查询障碍时再把坐标换回来（yk 对应原始 x，x0+i 对应原始 y）。
 inline bool HybridAStar::LineCheck(double x0, double y0, double x1, double y1) {
+    // 判断直线是否"陡峭"（y 方向跨度大于 x 方向）
     bool steep = (std::abs(y1 - y0) > std::abs(x1 - x0));
 
+    // 若陡峭则交换 x/y，使主轴始终为 x（保证 delta_x >= delta_y）
     if (steep) {
         std::swap(x0, y0);
         std::swap(y1, x1);
     }
 
+    // 保证从左到右遍历（x0 <= x1）
     if (x0 > x1) {
         std::swap(x0, x1);
         std::swap(y0, y1);
@@ -141,10 +191,10 @@ inline bool HybridAStar::LineCheck(double x0, double y0, double x1, double y1) {
 
     auto delta_x = x1 - x0;
     auto delta_y = std::abs(y1 - y0);
-    auto delta_error = delta_y / delta_x;
-    decltype(delta_x) error = 0;
+    auto delta_error = delta_y / delta_x;  // 每步 x 前进 1 时，y 方向的累积误差增量
+    decltype(delta_x) error = 0;           // 当前累积误差，超过 0.5 时副轴步进
     decltype(delta_x) y_step;
-    auto yk = y0;
+    auto yk = y0;                          // 当前副轴坐标
 
     if (y0 < y1) {
         y_step = 1;
@@ -154,6 +204,7 @@ inline bool HybridAStar::LineCheck(double x0, double y0, double x1, double y1) {
 
     auto N = static_cast<unsigned int>(x1 - x0);
     for (unsigned int i = 0; i < N; ++i) {
+        // steep 时坐标已交换，查询时需还原：(yk, x0+i) → 原始 (x, y)
         if (steep) {
             if (HasObstacle(Vec2i(yk, x0 + i * 1.0))
                 || BeyondBoundary(Vec2d(yk * MAP_GRID_RESOLUTION_,
@@ -170,6 +221,7 @@ inline bool HybridAStar::LineCheck(double x0, double y0, double x1, double y1) {
             }
         }
 
+        // 累积误差超过 0.5 时，副轴步进一格
         error += delta_error;
         if (error >= 0.5) {
             yk += y_step;
@@ -180,12 +232,29 @@ inline bool HybridAStar::LineCheck(double x0, double y0, double x1, double y1) {
     return true;
 }
 
+// 碰撞检测：判断车辆在位姿 (x, y, theta) 处是否与障碍物碰撞。
+// 返回 true 表示无碰撞，false 表示碰撞。
+//
+// 实现方式：对车体矩形的 4 条边依次做 Bresenham 直线扫描，
+// 逐格检查栅格地图中是否存在障碍物。
+//
+// 车体矩形 4 个角点在车体坐标系中的定义（后轴中心为原点，车头朝 +x）：
+//   pt0: (-rear_axle_dist,  width/2)  车尾左角
+//   pt1: (length-rear_axle_dist,  width/2)  车头左角
+//   pt2: (length-rear_axle_dist, -width/2)  车头右角
+//   pt3: (-rear_axle_dist, -width/2)  车尾右角
+//
+// 注意：只检测矩形的 4 条边而非内部填充，若障碍物恰好在矩形内部
+// 且不与任何边相交（如单像素孤立障碍），理论上存在漏检可能。
 bool HybridAStar::CheckCollision(const double &x, const double &y, const double &theta) {
     Timer timer;
+
+    // 构造旋转矩阵 R(theta)，将车体坐标系转换到世界坐标系
     Mat2d R;
     R << std::cos(theta), -std::sin(theta),
             std::sin(theta), std::cos(theta);
 
+    // 将 4 个角点从车体坐标系旋转平移到世界坐标系
     MatXd transformed_vehicle_shape;
     transformed_vehicle_shape.resize(8, 1);
     for (unsigned int i = 0; i < 4u; ++i) {
@@ -193,6 +262,7 @@ bool HybridAStar::CheckCollision(const double &x, const double &y, const double 
                 = R * vehicle_shape_.block<2, 1>(i * 2, 0) + Vec2d(x, y);
     }
 
+    // 将世界坐标系下的角点换算为栅格地图索引
     Vec2i transformed_pt_index_0 = Coordinate2MapGridIndex(
             transformed_vehicle_shape.block<2, 1>(0, 0)
     );
@@ -208,8 +278,10 @@ bool HybridAStar::CheckCollision(const double &x, const double &y, const double 
             transformed_vehicle_shape.block<2, 1>(6, 0)
     );
 
+    // 对矩形 4 条边逐一做 Bresenham 扫描，任意一条边碰到障碍则返回 false
     double y1, y0, x1, x0;
-    // pt1 -> pt0
+
+    // 左侧边：pt0（车尾左）→ pt1（车头左）
     x0 = static_cast<double>(transformed_pt_index_0.x());
     y0 = static_cast<double>(transformed_pt_index_0.y());
     x1 = static_cast<double>(transformed_pt_index_1.x());
@@ -219,7 +291,7 @@ bool HybridAStar::CheckCollision(const double &x, const double &y, const double 
         return false;
     }
 
-    // pt2 -> pt1
+    // 前侧边：pt1（车头左）→ pt2（车头右）
     x0 = static_cast<double>(transformed_pt_index_1.x());
     y0 = static_cast<double>(transformed_pt_index_1.y());
     x1 = static_cast<double>(transformed_pt_index_2.x());
@@ -229,7 +301,7 @@ bool HybridAStar::CheckCollision(const double &x, const double &y, const double 
         return false;
     }
 
-    // pt3 -> pt2
+    // 右侧边：pt2（车头右）→ pt3（车尾右）
     x0 = static_cast<double>(transformed_pt_index_2.x());
     y0 = static_cast<double>(transformed_pt_index_2.y());
     x1 = static_cast<double>(transformed_pt_index_3.x());
@@ -239,7 +311,7 @@ bool HybridAStar::CheckCollision(const double &x, const double &y, const double 
         return false;
     }
 
-    // pt0 -> pt3
+    // 后侧边：pt0（车尾左）→ pt3（车尾右）
     x0 = static_cast<double>(transformed_pt_index_0.x());
     y0 = static_cast<double>(transformed_pt_index_0.y());
     x1 = static_cast<double>(transformed_pt_index_3.x());
@@ -351,10 +423,21 @@ Vec2i HybridAStar::Coordinate2MapGridIndex(const Vec2d &pt) const {
     return grid_index;
 }
 
+// 枚举当前节点的所有可达邻居节点。
+// 对每个转向档位 i ∈ [-steering_discrete_num_, +steering_discrete_num_]，
+// 分别模拟前进和倒车两个方向：
+//   - 前轮转角 phi = i × steering_radian_step_size_
+//   - 以 move_step_size_ 为步长，调用 DynamicModel 积分 segment_length_discrete_num_ 步，
+//     同时逐步做碰撞检测；若中途碰障碍则丢弃该方向
+//   - 将终态对应的状态栅格索引、所有中间状态、转向档位、行驶方向打包成 StateNode 加入结果
+// 共产生最多 (2×steering_discrete_num_+1)×2 个邻居节点。
 void HybridAStar::GetNeighborNodes(const StateNode::Ptr &curr_node_ptr,
                                    std::vector<StateNode::Ptr> &neighbor_nodes) {
     neighbor_nodes.clear();
 
+    // 遍历所有转向档位 i ∈ [-steering_discrete_num_, +steering_discrete_num_]
+    // 对应前轮转角 phi = i × steering_radian_step_size_
+    // 每个档位分别模拟前进和倒车，最多产生 (2N+1)×2 个邻居节点
     for (int i = -steering_discrete_num_; i <= steering_discrete_num_; ++i) {
         VectorVec3d intermediate_state;
         bool has_obstacle = false;
@@ -365,7 +448,9 @@ void HybridAStar::GetNeighborNodes(const StateNode::Ptr &curr_node_ptr,
 
         const double phi = i * steering_radian_step_size_;
 
-        // forward
+        // 前进：以 move_step_size_ 为步长积分 segment_length_discrete_num_ 步
+        // 每步做一次碰撞检测，碰到障碍则丢弃该方向
+        // 最终只取终态作为邻居节点，中间状态存入 intermediate_states_ 供路径拼接用
         for (int j = 1; j <= segment_length_discrete_num_; j++) {
             DynamicModel(move_step_size_, phi, x, y, theta);
             intermediate_state.emplace_back(Vec3d(x, y, theta));
@@ -380,13 +465,13 @@ void HybridAStar::GetNeighborNodes(const StateNode::Ptr &curr_node_ptr,
         if (!BeyondBoundary(intermediate_state.back().head(2)) && !has_obstacle) {
             auto neighbor_forward_node_ptr = new StateNode(grid_index);
             neighbor_forward_node_ptr->intermediate_states_ = intermediate_state;
-            neighbor_forward_node_ptr->state_ = intermediate_state.back();
+            neighbor_forward_node_ptr->state_ = intermediate_state.back(); // 每个转向档位只扩展一个邻居节点
             neighbor_forward_node_ptr->steering_grade_ = i;
             neighbor_forward_node_ptr->direction_ = StateNode::FORWARD;
             neighbor_nodes.push_back(neighbor_forward_node_ptr);
         }
 
-        // backward
+        // 倒车：step_size 取负值，其余逻辑与前进相同
         has_obstacle = false;
         intermediate_state.clear();
         x = curr_node_ptr->state_.x();
@@ -439,21 +524,23 @@ bool HybridAStar::BeyondBoundary(const Vec2d &pt) const {
 
 double HybridAStar::ComputeH(const StateNode::Ptr &current_node_ptr,
                              const StateNode::Ptr &terminal_node_ptr) {
-    double h;
-    // L2
-//    h = (current_node_ptr->state_.head(2) - terminal_node_ptr->state_.head(2)).norm();
+    // 启发 1：RS 距离（考虑朝向和转弯半径，无障碍假设）
+    double h_rs = 0;
+    // h_rs = rs_path_ptr_->Distance(
+    //     current_node_ptr->state_.x(), current_node_ptr->state_.y(), current_node_ptr->state_.z(),
+    //     terminal_node_ptr->state_.x(), terminal_node_ptr->state_.y(), terminal_node_ptr->state_.z()
+    // );
 
-    // L1
-    h = (current_node_ptr->state_.head(2) - terminal_node_ptr->state_.head(2)).lpNorm<1>();
-
-    if (h < 3.0 * shot_distance_) {
-        h = rs_path_ptr_->Distance(current_node_ptr->state_.x(), current_node_ptr->state_.y(),
-                                   current_node_ptr->state_.z(),
-                                   terminal_node_ptr->state_.x(), terminal_node_ptr->state_.y(),
-                                   terminal_node_ptr->state_.z());
+    // 启发 2：2D Dijkstra 距离（考虑障碍物绕行，忽略朝向）
+    double h_2d = 0.0;
+    Vec2i idx = Coordinate2MapGridIndex(current_node_ptr->state_.head(2));
+    if (idx.x() >= 0 && idx.x() < MAP_GRID_SIZE_X_ &&
+        idx.y() >= 0 && idx.y() < MAP_GRID_SIZE_Y_) {
+        h_2d = heuristic_map_[idx.y() * MAP_GRID_SIZE_X_ + idx.x()];
     }
 
-    return h;
+    // 取两者最大值：更紧的下界，引导更准确
+    return std::max(h_rs, h_2d);
 }
 
 double HybridAStar::ComputeG(const StateNode::Ptr &current_node_ptr,
@@ -496,6 +583,14 @@ bool HybridAStar::Search(const Vec3d &start_state, const Vec3d &goal_state) {
     Timer search_used_time;
 
     double neighbor_time = 0.0, compute_h_time = 0.0, compute_g_time = 0.0;
+
+    // 预计算 2D A* 启发地图（从终点反向搜索，结果缓存供 ComputeH 查表）
+    // 仅当终点栅格索引发生变化时才重新计算，只改起点时直接复用缓存
+    Vec2i goal_idx = Coordinate2MapGridIndex(goal_state.head(2));
+    if (goal_idx != heuristic_goal_idx_) {
+        RunDijkstra2D(goal_state);
+        heuristic_goal_idx_ = goal_idx;
+    }
 
     const Vec3i start_grid_index = State2Index(start_state);
     const Vec3i goal_grid_index = State2Index(goal_state);
@@ -569,7 +664,7 @@ bool HybridAStar::Search(const Vec3d &start_state, const Vec3d &goal_state) {
             compute_g_time = compute_g_time + timer_get_neighbor.End();
 
             Timer timer_compute_h;
-            const double current_h = ComputeH(current_node_ptr, goal_node_ptr) * tie_breaker_;
+            const double neighbor_h = ComputeH(neighbor_node_ptr, goal_node_ptr) * tie_breaker_;
             compute_h_time = compute_h_time + timer_compute_h.End();
 
             const Vec3i &index = neighbor_node_ptr->grid_index_;
@@ -577,7 +672,7 @@ bool HybridAStar::Search(const Vec3d &start_state, const Vec3d &goal_state) {
                 neighbor_node_ptr->g_cost_ = current_node_ptr->g_cost_ + neighbor_edge_cost;
                 neighbor_node_ptr->parent_node_ = current_node_ptr;
                 neighbor_node_ptr->node_status_ = StateNode::IN_OPENSET;
-                neighbor_node_ptr->f_cost_ = neighbor_node_ptr->g_cost_ + current_h;
+                neighbor_node_ptr->f_cost_ = neighbor_node_ptr->g_cost_ + neighbor_h;
                 openset_.insert(std::make_pair(neighbor_node_ptr->f_cost_, neighbor_node_ptr));
                 state_node_map_[index.x()][index.y()][index.z()] = neighbor_node_ptr;
                 continue;
@@ -586,7 +681,7 @@ bool HybridAStar::Search(const Vec3d &start_state, const Vec3d &goal_state) {
 
                 if (state_node_map_[index.x()][index.y()][index.z()]->g_cost_ > g_cost_temp) {
                     neighbor_node_ptr->g_cost_ = g_cost_temp;
-                    neighbor_node_ptr->f_cost_ = g_cost_temp + current_h;
+                    neighbor_node_ptr->f_cost_ = g_cost_temp + neighbor_h;
                     neighbor_node_ptr->parent_node_ = current_node_ptr;
                     neighbor_node_ptr->node_status_ = StateNode::IN_OPENSET;
 
@@ -605,11 +700,12 @@ bool HybridAStar::Search(const Vec3d &start_state, const Vec3d &goal_state) {
 
         count++;
         if (count > 50000) {
-            ROS_WARN("Exceeded the number of iterations, the search failed");
+            ROS_WARN("Hybrid A*: exceeded max iterations (50000), search failed");
             return false;
         }
     }
 
+    ROS_WARN("Hybrid A*: open set exhausted, search failed");
     return false;
 }
 
@@ -644,10 +740,76 @@ VectorVec4d HybridAStar::GetSearchedTree() {
     return tree;
 }
 
+// 从终点出发做反向 Dijkstra（8邻域），将每个栅格到终点的最短距离写入 heuristic_map_。
+// 每次终点变化时执行一次，结果供 ComputeH() 查表复用，避免对每个节点单独跑搜索。
+// 直行代价 = MAP_GRID_RESOLUTION_，对角线代价 = √2 × MAP_GRID_RESOLUTION_。
+void HybridAStar::RunDijkstra2D(const Vec3d &goal_state) {
+    const int total = MAP_GRID_SIZE_X_ * MAP_GRID_SIZE_Y_;
+    const double INF = std::numeric_limits<double>::infinity();
+
+    std::fill(heuristic_map_, heuristic_map_ + total, INF);
+
+    Vec2i goal_idx = Coordinate2MapGridIndex(goal_state.head(2));
+    if (goal_idx.x() < 0 || goal_idx.x() >= MAP_GRID_SIZE_X_ ||
+        goal_idx.y() < 0 || goal_idx.y() >= MAP_GRID_SIZE_Y_) {
+        return;
+    }
+
+    // min-heap: (cost, flat_index)
+    using Entry = std::pair<double, int>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pq;
+
+    int goal_flat = goal_idx.y() * MAP_GRID_SIZE_X_ + goal_idx.x();
+    heuristic_map_[goal_flat] = 0.0;
+    pq.push({0.0, goal_flat});
+
+    // 8邻域偏移及对应代价
+    const int dx[8] = {1, -1, 0,  0, 1,  1, -1, -1};
+    const int dy[8] = {0,  0, 1, -1, 1, -1,  1, -1};
+    const double costs[8] = {
+        MAP_GRID_RESOLUTION_, MAP_GRID_RESOLUTION_,
+        MAP_GRID_RESOLUTION_, MAP_GRID_RESOLUTION_,
+        M_SQRT2 * MAP_GRID_RESOLUTION_, M_SQRT2 * MAP_GRID_RESOLUTION_,
+        M_SQRT2 * MAP_GRID_RESOLUTION_, M_SQRT2 * MAP_GRID_RESOLUTION_
+    };
+
+    while (!pq.empty()) {
+        double cost = pq.top().first;
+        int flat = pq.top().second;
+        pq.pop();
+
+        if (cost > heuristic_map_[flat]) continue;  // 已有更优路径，跳过
+
+        // 计算当前栅格的坐标，将一维数组的索引还原回二维栅格的坐标
+        int cx = flat % MAP_GRID_SIZE_X_;
+        int cy = flat / MAP_GRID_SIZE_X_;
+
+        for (int i = 0; i < 8; ++i) {
+            int nx = cx + dx[i];
+            int ny = cy + dy[i];
+
+            if (nx < 0 || nx >= MAP_GRID_SIZE_X_ || ny < 0 || ny >= MAP_GRID_SIZE_Y_) continue;
+            if (HasObstacle(nx, ny)) continue;
+
+            int nflat = ny * MAP_GRID_SIZE_X_ + nx;
+            double new_cost = heuristic_map_[flat] + costs[i];
+            if (new_cost < heuristic_map_[nflat]) {
+                heuristic_map_[nflat] = new_cost;
+                pq.push({new_cost, nflat});
+            }
+        }
+    }
+}
+
 void HybridAStar::ReleaseMemory() {
     if (map_data_ != nullptr) {
         delete[] map_data_;
         map_data_ = nullptr;
+    }
+
+    if (heuristic_map_ != nullptr) {
+        delete[] heuristic_map_;
+        heuristic_map_ = nullptr;
     }
 
     if (state_node_map_) {

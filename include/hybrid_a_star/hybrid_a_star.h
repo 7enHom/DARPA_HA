@@ -103,6 +103,10 @@ private:
 
     inline double ComputeH(const StateNode::Ptr &current_node_ptr, const StateNode::Ptr &terminal_node_ptr);
 
+    // 从终点出发做反向 Dijkstra（8邻域），将每个栅格到终点的最短距离写入 heuristic_map_
+    // 每次 Search() 调用前执行一次，结果供 ComputeH() 查表复用
+    void RunDijkstra2D(const Vec3d &goal_state);
+
     inline Vec3i State2Index(const Vec3d &state) const;
 
     inline Vec2d MapGridIndex2Coordinate(const Vec2i &grid_index) const;
@@ -128,6 +132,8 @@ private:
 
 private:
     uint8_t *map_data_ = nullptr;
+    double *heuristic_map_ = nullptr;  // 2D A* 启发代价缓存，与 map_data_ 同尺寸，存储每格到终点的最短距离
+    Vec2i heuristic_goal_idx_{-1, -1}; // 上次计算 2D A* 时的终点栅格索引，用于判断是否需要重算
     double STATE_GRID_RESOLUTION_{}, MAP_GRID_RESOLUTION_{};
     double ANGULAR_RESOLUTION_{};
     int STATE_GRID_SIZE_X_{}, STATE_GRID_SIZE_Y_{}, STATE_GRID_SIZE_PHI_{};

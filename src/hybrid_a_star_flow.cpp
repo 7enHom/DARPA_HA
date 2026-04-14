@@ -28,6 +28,7 @@
 #include "hybrid_a_star/hybrid_a_star_flow.h"
 
 #include <nav_msgs/Path.h>
+#include <std_msgs/ColorRGBA.h>
 #include <visualization_msgs/Marker.h>
 #include <visualization_msgs/MarkerArray.h>
 #include <tf/transform_datatypes.h>
@@ -69,6 +70,8 @@ HybridAStarFlow::HybridAStarFlow(ros::NodeHandle &nh) {
     vehicle_path_pub_ = nh.advertise<visualization_msgs::MarkerArray>("vehicle_path", 1);
 
     has_map_ = false;
+    segment_length_ = segment_length;
+    segment_length_discrete_num_ = segment_length_discrete_num;
 }
 
 void HybridAStarFlow::Run() {
@@ -83,12 +86,17 @@ void HybridAStarFlow::Run() {
         costmap_deque_.pop_front();
 
         const double map_resolution = static_cast<float>(current_costmap_ptr_->info.resolution);
+        // state_grid_resolution 必须与 segment_length 保持一致。
+        // 状态栅格用于对连续状态去重：落在同一格子的节点只保留 f_cost 最低的一个。
+        // 若 segment_length < state_grid_resolution（原来硬编码为 1.0），
+        // 则直行一步可能仍落在当前格子内被剪枝，而转弯一步因方向偏移更容易落入相邻格子而存活，
+        // 导致搜索器系统性地偏好转弯路径，产生蜿蜒轨迹。
         kinodynamic_astar_searcher_ptr_->Init(
                 current_costmap_ptr_->info.origin.position.x,
                 1.0 * current_costmap_ptr_->info.width * current_costmap_ptr_->info.resolution,
                 current_costmap_ptr_->info.origin.position.y,
                 1.0 * current_costmap_ptr_->info.height * current_costmap_ptr_->info.resolution,
-                1.0, map_resolution
+                segment_length_, map_resolution
         );
 
         unsigned int map_w = std::floor(current_costmap_ptr_->info.width);
@@ -104,8 +112,25 @@ void HybridAStarFlow::Run() {
     }
     costmap_deque_.clear();
 
-    while (HasStartPose() && HasGoalPose()) {
-        InitPoseData();
+    // 用最新起点更新缓存，有新数据则标记需要重规划
+    if (HasStartPose()) {
+        current_init_pose_ptr_ = init_pose_deque_.back();
+        init_pose_deque_.clear();
+        has_start_ = true;
+        need_replan_ = true;
+    }
+
+    // 用最新终点更新缓存，有新数据则标记需要重规划
+    if (HasGoalPose()) {
+        current_goal_pose_ptr_ = goal_pose_deque_.back();
+        goal_pose_deque_.clear();
+        has_goal_ = true;
+        need_replan_ = true;
+    }
+
+    // 起点和终点都就绪，且有新数据时才执行规划
+    if (has_start_ && has_goal_ && need_replan_) {
+        need_replan_ = false;
 
         double start_yaw = tf::getYaw(current_init_pose_ptr_->pose.pose.orientation);
         double goal_yaw = tf::getYaw(current_goal_pose_ptr_->pose.orientation);
@@ -124,7 +149,7 @@ void HybridAStarFlow::Run() {
         if (kinodynamic_astar_searcher_ptr_->Search(start_state, goal_state)) {
             auto path = kinodynamic_astar_searcher_ptr_->GetPath();
             PublishPath(path);
-            PublishVehiclePath(path, 4.0, 2.0, 5u);
+            PublishVehiclePath(path, 0.8, 1.7, 5u);
             PublishSearchedTree(kinodynamic_astar_searcher_ptr_->GetSearchedTree());
 
             nav_msgs::Path path_ros;
@@ -195,14 +220,29 @@ bool HybridAStarFlow::HasStartPose() {
 void HybridAStarFlow::PublishPath(const VectorVec3d &path) {
     nav_msgs::Path nav_path;
 
+    // 每隔 path_publish_step_ 个点发布一次，避免 RViz 箭头过密
+    // path_publish_step_ = segment_length_discrete_num（即每个搜索节点取末尾一点）
+    const unsigned int step = static_cast<unsigned int>(segment_length_discrete_num_);
+
     geometry_msgs::PoseStamped pose_stamped;
-    for (const auto &pose: path) {
+    for (unsigned int idx = 0; idx < path.size(); idx += step) {
+        const auto &pose = path[idx];
         pose_stamped.header.frame_id = "world";
         pose_stamped.pose.position.x = pose.x();
         pose_stamped.pose.position.y = pose.y();
         pose_stamped.pose.position.z = 0.0;
         pose_stamped.pose.orientation = tf::createQuaternionMsgFromYaw(pose.z());
 
+        nav_path.poses.emplace_back(pose_stamped);
+    }
+    // 确保终点一定被加入
+    if (!path.empty() && (path.size() - 1) % step != 0) {
+        const auto &last = path.back();
+        pose_stamped.header.frame_id = "world";
+        pose_stamped.pose.position.x = last.x();
+        pose_stamped.pose.position.y = last.y();
+        pose_stamped.pose.position.z = 0.0;
+        pose_stamped.pose.orientation = tf::createQuaternionMsgFromYaw(last.z());
         nav_path.poses.emplace_back(pose_stamped);
     }
 
@@ -216,32 +256,68 @@ void HybridAStarFlow::PublishVehiclePath(const VectorVec3d &path, double width,
                                          double length, unsigned int vehicle_interval = 5u) {
     visualization_msgs::MarkerArray vehicle_array;
 
-    for (unsigned int i = 0; i < path.size(); i += vehicle_interval) {
+    // 先发一个 DELETE_ALL Marker 清除上一帧的所有旧 Marker
+    visualization_msgs::Marker clear_marker;
+    clear_marker.action = visualization_msgs::Marker::DELETEALL;
+    vehicle_array.markers.emplace_back(clear_marker);
+
+    // 收集要绘制的帧索引：常规间隔帧 + 末帧（若末帧不在常规间隔上则额外加入）
+    std::vector<unsigned int> indices;
+    for (unsigned int i = 0; i < path.size(); i += vehicle_interval)
+        indices.push_back(i);
+    if (!path.empty() && (path.size() - 1) % vehicle_interval != 0)
+        indices.push_back(static_cast<unsigned int>(path.size() - 1));
+
+    int marker_id = 0;
+    const double rear_axle_to_center = length / 2.0 - 0.5;  // 0.5 = rear_axle_dist
+
+    for (unsigned int idx = 0; idx < indices.size(); ++idx) {
+        unsigned int i = indices[idx];
+        const double yaw = path[i].z();
+        const bool is_first = (i == 0);
+        const bool is_last  = (i == static_cast<unsigned int>(path.size() - 1));
+
+        // --- 车体矩形 ---
         visualization_msgs::Marker vehicle;
-
-        if (i == 0) {
-            vehicle.action = 3;
-        }
-
         vehicle.header.frame_id = "world";
         vehicle.header.stamp = ros::Time::now();
         vehicle.type = visualization_msgs::Marker::CUBE;
-        vehicle.id = static_cast<int>(i / vehicle_interval);
-        vehicle.scale.x = width;
-        vehicle.scale.y = length;
+        vehicle.action = visualization_msgs::Marker::ADD;
+        vehicle.id = marker_id++;
+        vehicle.scale.x = length;  // 局部 x = 车长方向
+        vehicle.scale.y = width;   // 局部 y = 车宽方向
         vehicle.scale.z = 0.01;
-        vehicle.color.a = 0.1;
-
-        vehicle.color.r = 1.0;
-        vehicle.color.b = 0.0;
-        vehicle.color.g = 0.0;
-
-        vehicle.pose.position.x = path[i].x();
-        vehicle.pose.position.y = path[i].y();
+        vehicle.pose.position.x = path[i].x() + rear_axle_to_center * std::cos(yaw);
+        vehicle.pose.position.y = path[i].y() + rear_axle_to_center * std::sin(yaw);
         vehicle.pose.position.z = 0.0;
+        vehicle.pose.orientation = tf::createQuaternionMsgFromYaw(yaw);
 
-        vehicle.pose.orientation = tf::createQuaternionMsgFromYaw(path[i].z());
+        if (is_first) {
+            vehicle.color = [](){ std_msgs::ColorRGBA c; c.r=0; c.g=1; c.b=0; c.a=0.6; return c; }();
+        } else if (is_last) {
+            vehicle.color = [](){ std_msgs::ColorRGBA c; c.r=0; c.g=0; c.b=1; c.a=0.6; return c; }();
+        } else {
+            vehicle.color = [](){ std_msgs::ColorRGBA c; c.r=1; c.g=0; c.b=0; c.a=0.1; return c; }();
+        }
         vehicle_array.markers.emplace_back(vehicle);
+
+        // --- 起点/终点的里程中心（后轴中心）用小球标出 ---
+        if (is_first || is_last) {
+            visualization_msgs::Marker axle;
+            axle.header.frame_id = "world";
+            axle.header.stamp = ros::Time::now();
+            axle.type = visualization_msgs::Marker::SPHERE;
+            axle.action = visualization_msgs::Marker::ADD;
+            axle.id = marker_id++;
+            axle.scale.x = axle.scale.y = axle.scale.z = 0.15;
+            axle.pose.position.x = path[i].x();
+            axle.pose.position.y = path[i].y();
+            axle.pose.position.z = 0.02;
+            axle.pose.orientation.w = 1.0;
+            axle.color = vehicle.color;
+            axle.color.a = 1.0;  // 小球完全不透明
+            vehicle_array.markers.emplace_back(axle);
+        }
     }
 
     vehicle_path_pub_.publish(vehicle_array);

@@ -80,6 +80,11 @@ private:
     ros::Time timestamp_;
 
     bool has_map_{};
+    bool has_start_{};
+    bool has_goal_{};
+    bool need_replan_{};
+    double segment_length_{1.0};     // 每步弧长，同时作为状态栅格分辨率
+    int segment_length_discrete_num_{8};
 };
 
 #endif //HYBRID_A_STAR_HYBRID_A_STAR_FLOW_H
